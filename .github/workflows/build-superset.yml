@@ -2,8 +2,8 @@ name: Build Superset Custom Image
 
 on:
   schedule:
-    # Poll upstream apache/superset tags every 6 hours
-    - cron: '0 */6 * * *'
+    # Poll upstream apache/superset tags daily at 02:00 UTC
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       tag:
