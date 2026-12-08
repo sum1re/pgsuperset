@@ -1,0 +1,202 @@
+name: Build Superset Custom Image
+
+on:
+  schedule:
+    # Poll upstream apache/superset tags every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Specific upstream Superset tag to build (leave empty to auto-detect latest unbuilt >= 7.0.0 tag)'
+        required: false
+        default: ''
+        type: string
+      languages:
+        description: 'Space or comma separated locale codes to retain (en is always kept)'
+        required: false
+        default: ''
+        type: string
+      db_drivers:
+        description: 'Space or comma separated Python database driver packages'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Rebuild latest upstream tag even if already published in GHCR'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-superset-${{ github.event.inputs.tag || 'auto' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve upstream tag & build config
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_latest: ${{ steps.resolve.outputs.is_latest }}
+      image_name: ${{ steps.resolve.outputs.image_name }}
+      languages: ${{ steps.config.outputs.languages }}
+      db_drivers: ${{ steps.config.outputs.db_drivers }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve language and driver configuration
+        id: config
+        env:
+          INPUT_LANGUAGES: ${{ inputs.languages }}
+          VAR_LANGUAGES: ${{ vars.SUPERSET_LANGUAGES }}
+          INPUT_DB_DRIVERS: ${{ inputs.db_drivers }}
+          VAR_DB_DRIVERS: ${{ vars.SUPERSET_DB_DRIVERS }}
+        run: |
+          languages="$(printf '%s' "${INPUT_LANGUAGES:-${VAR_LANGUAGES:-zh en}}" | tr '\r\n' '  ' | xargs)"
+          db_drivers="$(printf '%s' "${INPUT_DB_DRIVERS:-${VAR_DB_DRIVERS:-psycopg2-binary}}" | tr '\r\n' '  ' | xargs)"
+          echo "languages=${languages}" >> "${GITHUB_OUTPUT}"
+          echo "db_drivers=${db_drivers}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve target upstream Superset tag
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_BUILD: ${{ inputs.force }}
+          MIN_MAJOR: '7'
+        run: python3 .github/scripts/resolve_tag.py
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout custom image repository
+        uses: actions/checkout@v7
+
+      - name: Clone apache/superset at tag ${{ needs.prepare.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "${{ needs.prepare.outputs.tag }}" \
+            https://github.com/apache/superset.git upstream
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build upstream Superset Final lean image with translations
+        uses: docker/build-push-action@v7
+        with:
+          context: upstream
+          file: upstream/Dockerfile
+          target: lean
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILD_TRANSLATIONS=true
+          outputs: type=oci,dest=/tmp/superset-lean.tar
+          cache-from: type=gha,scope=superset-lean-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=superset-lean-${{ matrix.arch }}
+
+      - name: Unpack upstream lean OCI layout
+        id: unpack_lean
+        run: |
+          mkdir -p /tmp/lean-oci
+          tar -xf /tmp/superset-lean.tar -C /tmp/lean-oci
+          rm -f /tmp/superset-lean.tar
+          digest="$(jq -r '.manifests[0].digest' /tmp/lean-oci/index.json)"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build & push custom image by digest
+        id: build_custom
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          build-contexts: |
+            superset-lean=oci-layout:///tmp/lean-oci@${{ steps.unpack_lean.outputs.digest }}
+          build-args: |
+            BASE_IMAGE=superset-lean
+            LANGUAGES=${{ needs.prepare.outputs.languages }}
+            DB_DRIVERS=${{ needs.prepare.outputs.db_drivers }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.tag }}
+            org.opencontainers.image.title=Custom Apache Superset (lean + translations + drivers)
+          outputs: type=image,name=${{ needs.prepare.outputs.image_name }},push-by-digest=true,push=true
+
+      - name: Save architecture digest artifact
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "${{ steps.build_custom.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}.digest"
+
+      - name: Publish digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create multi-arch manifest & push tags
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_LATEST: ${{ needs.prepare.outputs.is_latest }}
+        run: |
+          tags=(-t "${IMAGE_NAME}:${TAG}")
+          if [ "${IS_LATEST}" = "true" ]; then
+            tags+=(-t "${IMAGE_NAME}:latest")
+          fi
+          sources=()
+          for f in /tmp/digests/*.digest; do
+            digest="$(cat "${f}")"
+            sources+=("${IMAGE_NAME}@${digest}")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE_NAME}:${TAG}"
