@@ -153,7 +153,7 @@ jobs:
           printf '%s' "${{ steps.build_custom.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}.digest"
 
       - name: Publish digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
